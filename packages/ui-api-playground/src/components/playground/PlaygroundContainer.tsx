@@ -153,9 +153,14 @@ export default function PlaygroundContainer({
   const [wabasForBusinessError, setWabasForBusinessError] = useState<string | null>(null);
 
   // Helper function to get API key for a project (with caching)
+  const projectApiKeyCacheRef = useRef(projectApiKeyCache);
+  projectApiKeyCacheRef.current = projectApiKeyCache;
+  const selectedWabaRef = useRef(config.selectedWaba);
+  selectedWabaRef.current = config.selectedWaba;
+
   const getProjectApiKey = useCallback(async (projectId: string): Promise<string> => {
-    if (projectApiKeyCache[projectId]) {
-      return projectApiKeyCache[projectId];
+    if (Object.prototype.hasOwnProperty.call(projectApiKeyCacheRef.current, projectId)) {
+      return projectApiKeyCacheRef.current[projectId] || '';
     }
     
     try {
@@ -173,7 +178,7 @@ export default function PlaygroundContainer({
       console.warn(`Failed to fetch API key for project ${projectId}:`, error);
       return '';
     }
-  }, [projectApiKeyCache, wabaService]);
+  }, [wabaService]);
 
   // Fetch businesses (API Playground only)
   const fetchBusinesses = useCallback(async () => {
@@ -244,24 +249,29 @@ export default function PlaygroundContainer({
       const projectApiKeys: Record<string, string> = {}; // Cache API keys per project
 
       for (const project of wabaDetails.projects) {
-        // Fetch API key once per project (not per phone number)
+        // Product playground sends with the signed-in session, so the account
+        // list does not wait on an API key. An empty key must not restart loading.
         let projectApiKey = '';
-        
-        // Check if we already have this project's API key cached
-        if (projectApiKeyCache[project.projectId]) {
-          projectApiKey = projectApiKeyCache[project.projectId] || '';
-        } else {
-          try {
-            const apiKeyData = await wabaService.getAPIKey(project.projectId);
-            projectApiKey = apiKeyData.apiKey;
-            projectApiKeys[project.projectId] = projectApiKey;
-            // Cache the API key for future use
-            setProjectApiKeyCache(prev => ({
-              ...prev,
-              [project.projectId]: projectApiKey
-            }));
-          } catch (error) {
-            console.warn(`Failed to fetch API key for project ${project.projectId}:`, error);
+
+        if (apiEndpoint !== 'sendzen') {
+          if (Object.prototype.hasOwnProperty.call(projectApiKeyCacheRef.current, project.projectId)) {
+            projectApiKey = projectApiKeyCacheRef.current[project.projectId] || '';
+          } else {
+            try {
+              const apiKeyData = await wabaService.getAPIKey(project.projectId);
+              projectApiKey = apiKeyData.apiKey;
+              projectApiKeys[project.projectId] = projectApiKey;
+              projectApiKeyCacheRef.current = {
+                ...projectApiKeyCacheRef.current,
+                [project.projectId]: projectApiKey,
+              };
+              setProjectApiKeyCache(prev => ({
+                ...prev,
+                [project.projectId]: projectApiKey
+              }));
+            } catch (error) {
+              console.warn(`Failed to fetch API key for project ${project.projectId}:`, error);
+            }
           }
         }
 
@@ -293,7 +303,7 @@ export default function PlaygroundContainer({
       setApiKeys(newApiKeys);
 
       // Auto-select first WABA if none selected
-      if (options.length > 0 && !config.selectedWaba) {
+      if (options.length > 0 && !selectedWabaRef.current) {
         const firstOption = options[0];
         if (firstOption) {
           setConfig(prev => ({
@@ -311,7 +321,7 @@ export default function PlaygroundContainer({
     } finally {
       setWabaLoading(false);
     }
-  }, [config.selectedWaba, config.accessToken, apiEndpoint, projectApiKeyCache, wabaService]);
+  }, [config.accessToken, apiEndpoint, wabaService]);
 
   // Fetch message templates using Facebook Graph API
   const fetchMessageTemplates = useCallback(async () => {
@@ -613,16 +623,31 @@ export default function PlaygroundContainer({
     
     try {
       const requestBody = generateRequestBody(config);
+      const selectedProjectId =
+        wabaOptions.find((option) => option.value === config.selectedWaba)?.projectId ?? "";
+
+      if (apiEndpoint === "sendzen" && !selectedProjectId) {
+        setIsLoading(false);
+        setShowResponse(true);
+        setApiError("Select a WhatsApp number before sending.");
+        setApiResponse({
+          status: 0,
+          statusText: "Missing project",
+          data: { error: "Select a WhatsApp number before sending." },
+        });
+        return;
+      }
       
-       // Product app: same-origin /v1 rewrite → API_BASE_URL. Standalone playground falls back to prod.
+       // Product app: cookie session on POST /v1/web/messages. Standalone playground uses the Facebook token.
        const endpointUrl = apiEndpoint === 'sendzen' 
-         ? '/v1/messages'
+         ? `/v1/web/messages?projectId=${encodeURIComponent(selectedProjectId)}`
          : `https://graph.facebook.com/v21.0/${config.phoneNumberId}/messages`;
        
        const response = await fetch(endpointUrl, {
         method: 'POST',
+        credentials: apiEndpoint === 'sendzen' ? 'include' : 'same-origin',
         headers: {
-          'Authorization': `Bearer ${config.accessToken}`,
+          ...(apiEndpoint === 'sendzen' ? {} : { 'Authorization': `Bearer ${config.accessToken}` }),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(requestBody),
